@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Extract candidate Vue routes and API paths from a URL or saved build files."""
+"""Extract candidate Vue routes and API paths from a URL, HAR, or saved build files."""
 import argparse
+import base64
+import binascii
 import json
 import re
 import sys
@@ -94,9 +96,49 @@ def local_files(root):
             yield str(file.relative_to(root)), kind, file.read_text(encoding='utf-8', errors='replace')
 
 
+def har_files(file):
+    try:
+        data = json.loads(file.read_text(encoding='utf-8-sig'))
+        entries = data['log']['entries']
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f'invalid HAR: {exc}') from exc
+    if not isinstance(entries, list):
+        raise ValueError('invalid HAR: log.entries must be a list')
+    for entry in entries:
+        try:
+            url = entry['request']['url']
+            content = entry['response']['content']
+            body = content['text']
+        except (KeyError, TypeError):
+            continue
+        if not isinstance(url, str) or not isinstance(body, str):
+            continue
+        try:
+            if content.get('encoding', '').lower() == 'base64':
+                raw = base64.b64decode(body, validate=True)
+                if len(raw) > MAX_BYTES:
+                    continue
+                body = raw.decode('utf-8', errors='replace')
+            elif len(body.encode('utf-8')) > MAX_BYTES:
+                continue
+        except (ValueError, binascii.Error):
+            continue
+        path = urlsplit(url).path.lower()
+        mime = content.get('mimeType', '').lower()
+        if path.endswith('.map'):
+            kind = 'map'
+        elif path.endswith('.vue') or path.endswith('.js') or 'javascript' in mime:
+            kind = 'js'
+        elif path.endswith(('.html', '.htm')) or 'text/html' in mime:
+            kind = 'html'
+        else:
+            continue
+        yield url, kind, body
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('source', help='HTTP(S) URL or directory of saved HTML, JS, Vue, and JS map files')
+    parser.add_argument('source', help='HTTP(S) URL, HAR file, or directory of saved build files')
     parser.add_argument('--json', action='store_true', help='Output machine-readable JSON')
     parser.add_argument('--max-files', type=int, default=30, help='Maximum HTTP files to request (default: 30)')
     args = parser.parse_args()
@@ -106,9 +148,15 @@ def main():
         files = remote_files(args.source, args.max_files)
     else:
         root = Path(args.source).resolve()
-        if not root.is_dir():
-            parser.error('source must be an HTTP(S) URL or existing directory')
-        files = local_files(root)
+        if root.is_dir():
+            files = local_files(root)
+        elif root.is_file() and root.suffix.lower() == '.har':
+            try:
+                files = list(har_files(root))
+            except ValueError as exc:
+                parser.error(str(exc))
+        else:
+            parser.error('source must be an HTTP(S) URL, HAR file, or existing directory')
     found = {}
     scripts = set()
     fetched = []
